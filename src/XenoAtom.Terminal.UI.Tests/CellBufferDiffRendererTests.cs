@@ -158,5 +158,67 @@ public sealed class CellBufferDiffRendererTests
         Assert.IsFalse(delta.Contains("\x1b[1;1H"), $"columns left of the box must not be rewritten: {delta}");
         Assert.IsFalse(delta.Contains("\x1b[1;7H"), $"columns right of the box must not be rewritten: {delta}");
     }
+
+    /// <summary>
+    /// Every row of an invalidated region must be forced, including the rows below its right edge.
+    /// The row check used to be bounded by the region's right edge, so a region taller than it is
+    /// wide (right &lt; bottom) left its lower rows unforced: the caller believed the whole region
+    /// was rewritten while the repair silently skipped them.
+    /// </summary>
+    [TestMethod]
+    public void InvalidateRegion_ForcesEveryRow_WhenRegionIsTallerThanWide()
+    {
+        var backend = new InMemoryTerminalBackend(new TerminalSize(10, 10));
+        using var session = Terminal.Open(backend, new TerminalOptions { ImplicitStartInput = true }, force: true);
+        using var renderer = new CellBufferDiffRenderer();
+
+        var buffer = new CellBuffer(10, 10);
+        buffer.Clear(Style.None);
+
+        renderer.RenderFullscreen(session.Instance, buffer, wantsCursor: false, cursorX: 0, cursorY: 0);
+        var afterFirst = backend.GetOutText().Length;
+
+        // (1,1,3,6): right edge 4, bottom edge 7 — only the bottom edge covers every row.
+        renderer.InvalidateRegion(new Rectangle(1, 1, 3, 6));
+        renderer.RenderFullscreen(session.Instance, buffer, wantsCursor: false, cursorX: 0, cursorY: 0);
+        var delta = backend.GetOutText().Substring(afterFirst);
+
+        for (var y = 1; y <= 6; y++)
+        {
+            StringAssert.Contains(delta, $"\x1b[{y + 1};2H", $"row {y + 1} of the region must be rewritten: {delta}");
+        }
+
+        Assert.IsFalse(delta.Contains("\x1b[1;"), $"rows above the region must not be rewritten: {delta}");
+        Assert.IsFalse(delta.Contains("\x1b[8;"), $"rows below the region must not be rewritten: {delta}");
+    }
+
+    /// <summary>
+    /// Rows below an invalidated region must stay untouched when the region is wider than it is
+    /// tall (right &gt; bottom): the right edge must not extend the region downwards.
+    /// </summary>
+    [TestMethod]
+    public void InvalidateRegion_DoesNotForceRowsBelowTheRegion()
+    {
+        var backend = new InMemoryTerminalBackend(new TerminalSize(10, 10));
+        using var session = Terminal.Open(backend, new TerminalOptions { ImplicitStartInput = true }, force: true);
+        using var renderer = new CellBufferDiffRenderer();
+
+        var buffer = new CellBuffer(10, 10);
+        buffer.Clear(Style.None);
+
+        renderer.RenderFullscreen(session.Instance, buffer, wantsCursor: false, cursorX: 0, cursorY: 0);
+        var afterFirst = backend.GetOutText().Length;
+
+        // (2,2,5,2): right edge 7, bottom edge 4 — rows 4..6 are outside the region.
+        renderer.InvalidateRegion(new Rectangle(2, 2, 5, 2));
+        renderer.RenderFullscreen(session.Instance, buffer, wantsCursor: false, cursorX: 0, cursorY: 0);
+        var delta = backend.GetOutText().Substring(afterFirst);
+
+        StringAssert.Contains(delta, "\x1b[3;3H");
+        StringAssert.Contains(delta, "\x1b[4;3H");
+        Assert.IsFalse(delta.Contains("\x1b[5;"), $"rows below the region must not be rewritten: {delta}");
+        Assert.IsFalse(delta.Contains("\x1b[6;"), $"rows below the region must not be rewritten: {delta}");
+        Assert.IsFalse(delta.Contains("\x1b[7;"), $"rows below the region must not be rewritten: {delta}");
+    }
 }
 

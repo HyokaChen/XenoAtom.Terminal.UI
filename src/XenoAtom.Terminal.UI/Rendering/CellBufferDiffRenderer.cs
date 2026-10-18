@@ -140,10 +140,13 @@ public sealed class CellBufferDiffRenderer : IDisposable
 
         // Cells inside an invalidated region are always treated as changed, so the region is
         // rewritten even though the buffer is identical to the last emitted frame.
+        // The row check must use the region's bottom edge: using the right edge left the lower rows
+        // of a region taller than it is wide (right < bottom) unforced, so the repair silently
+        // skipped them, and it forced rows below a region wider than it is tall (right > bottom).
         bool IsForced(int x, int y) =>
             _hasForceRegion &&
             x >= _forceRegion.X && x < _forceRegion.Right &&
-            y >= _forceRegion.Y && y < _forceRegion.Right;
+            y >= _forceRegion.Y && y < _forceRegion.Bottom;
 
         void BeginOutput()
         {
