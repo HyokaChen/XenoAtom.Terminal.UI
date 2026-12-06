@@ -725,11 +725,15 @@ public sealed partial class DocumentFlow : Visual, IScrollable
 
             if (_layoutCacheValid &&
                 _layoutWidth == viewportWidth &&
-                _layoutItemsVersion == itemsVersion &&
                 _layoutItemSpacing == itemSpacing &&
                 _layoutDefaultPadding == defaultPadding &&
-                _documentLayouts.Count == items.Count &&
-                !HasDocumentVersionChanges(items, viewportWidth))
+                _documentLayouts.Count <= items.Count &&
+                TryRefreshLayoutsIncrementally(
+                    items,
+                    viewportWidth,
+                    itemSpacing,
+                    defaultPadding,
+                    itemsVersion))
             {
                 return;
             }
@@ -808,40 +812,125 @@ public sealed partial class DocumentFlow : Visual, IScrollable
             }
         }
 
-        private bool HasDocumentVersionChanges(BindableList<DocumentFlowItem> items, int viewportWidth)
+        /// <summary>
+        /// Refresh only documents whose content or block structure changed. DocumentFlow's
+        /// common operation is replacing one tool/stream card in a long conversation; rebuilding
+        /// every document on each replacement turns a 257-message session into visible input lag.
+        /// </summary>
+        private bool TryRefreshLayoutsIncrementally(
+            BindableList<DocumentFlowItem> items,
+            int viewportWidth,
+            int itemSpacing,
+            Thickness defaultPadding,
+            int itemsVersion)
         {
-            if (_documentLayouts.Count != items.Count)
+            var oldCount = _documentLayouts.Count;
+            if (oldCount > items.Count)
+            {
+                return false;
+            }
+
+            List<int>? changed = null;
+            var firstChanged = int.MaxValue;
+            for (var index = 0; index < oldCount; index++)
+            {
+                if (!DocumentLayoutNeedsRefresh(items[index], index, viewportWidth))
+                {
+                    continue;
+                }
+
+                changed ??= [];
+                changed.Add(index);
+                if (index < firstChanged)
+                {
+                    firstChanged = index;
+                }
+            }
+
+            if (changed is null && items.Count == oldCount)
+            {
+                // Same item list, but a caller replaced an item without changing its content
+                // (alignment/style-only). That path still needs the conservative full rebuild.
+                return _layoutItemsVersion == itemsVersion;
+            }
+
+            if (_documentOffsets.Length < items.Count + 1)
+            {
+                Array.Resize(ref _documentOffsets, items.Count + 1);
+            }
+
+            if (changed is not null)
+            {
+                foreach (var index in changed)
+                {
+                    _documentLayouts[index] = BuildDocumentLayout(
+                        items[index],
+                        index,
+                        viewportWidth,
+                        defaultPadding
+                    );
+                }
+            }
+
+            if (items.Count > oldCount)
+            {
+                for (var index = oldCount; index < items.Count; index++)
+                {
+                    _documentLayouts.Add(
+                        BuildDocumentLayout(items[index], index, viewportWidth, defaultPadding)
+                    );
+                }
+                if (oldCount < firstChanged)
+                {
+                    firstChanged = oldCount;
+                }
+            }
+
+            RecycleActiveBlocksNoLongerMatchingItems(items);
+            RecomputeDocumentOffsetsFrom(firstChanged, itemSpacing);
+            _layoutWidth = viewportWidth;
+            _layoutItemsVersion = itemsVersion;
+            _layoutItemSpacing = itemSpacing;
+            _layoutDefaultPadding = defaultPadding;
+            return true;
+        }
+
+        /// <summary>Whether one document's cached layout no longer matches its content.</summary>
+        private bool DocumentLayoutNeedsRefresh(
+            DocumentFlowItem item,
+            int index,
+            int viewportWidth
+        )
+        {
+            var content = item.Content;
+            if (content is null)
             {
                 return true;
             }
 
-            for (var index = 0; index < items.Count; index++)
+            var layout = _documentLayouts[index];
+            var bubbleWidth = ResolveBubbleWidth(item, viewportWidth);
+            if (
+                layout.ContentVersion != content.Version
+                || layout.BubbleWidth != bubbleWidth
+                || layout.Blocks.Length != content.BlockCount
+            )
             {
-                var item = items[index];
-                var content = item.Content;
-                if (content is null)
+                return true;
+            }
+
+            for (var blockIndex = 0; blockIndex < layout.Blocks.Length; blockIndex++)
+            {
+                var block = content.GetBlock(blockIndex);
+                var blockLayout = layout.Blocks[blockIndex];
+                if (
+                    !ReferenceEquals(blockLayout.Block, block)
+                    || blockLayout.Version != block.Version
+                    || blockLayout.MarginTop != Math.Max(0, block.MarginTop)
+                    || blockLayout.MarginBottom != Math.Max(0, block.MarginBottom)
+                )
                 {
                     return true;
-                }
-
-                var layout = _documentLayouts[index];
-                var bubbleWidth = ResolveBubbleWidth(item, viewportWidth);
-                if (layout.ContentVersion != content.Version || layout.BubbleWidth != bubbleWidth || layout.Blocks.Length != content.BlockCount)
-                {
-                    return true;
-                }
-
-                for (var blockIndex = 0; blockIndex < layout.Blocks.Length; blockIndex++)
-                {
-                    var block = content.GetBlock(blockIndex);
-                    var blockLayout = layout.Blocks[blockIndex];
-                    if (!ReferenceEquals(blockLayout.Block, block) ||
-                        blockLayout.Version != block.Version ||
-                        blockLayout.MarginTop != Math.Max(0, block.MarginTop) ||
-                        blockLayout.MarginBottom != Math.Max(0, block.MarginBottom))
-                    {
-                        return true;
-                    }
                 }
             }
 
