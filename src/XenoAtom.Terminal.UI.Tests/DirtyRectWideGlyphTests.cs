@@ -5,7 +5,7 @@
 namespace XenoAtom.Terminal.UI.Tests;
 
 /// <summary>
-/// Tests for <see cref="TerminalApp.ExpandDirtyRectAroundWideGlyphs"/>, the alignment that keeps
+/// Tests for <see cref="CellBuffer.AlignToGlyphBoundaries"/>, the alignment that keeps
 /// <see cref="CellBuffer.ClearCurrentClip"/> from clearing a cell it will never repaint.
 /// </summary>
 [TestClass]
@@ -26,7 +26,7 @@ public sealed class DirtyRectWideGlyphTests
         buffer.SetCell(2, 0, new Rune('中'), Style.None);
 
         var rect = new Rectangle(3, 0, 2, 1);
-        var aligned = TerminalApp.ExpandDirtyRectAroundWideGlyphs(buffer, rect);
+        var aligned = buffer.AlignToGlyphBoundaries(rect);
 
         Assert.AreEqual(2, aligned.X, "the lead of the wide glyph must be inside the rect");
         Assert.AreEqual(3, aligned.Width, "the rect must still cover its original columns");
@@ -45,7 +45,7 @@ public sealed class DirtyRectWideGlyphTests
         buffer.SetCell(3, 0, new Rune('中'), Style.None);
 
         var rect = new Rectangle(1, 0, 3, 1); // covers columns 1..3, right edge exclusive at 4
-        var aligned = TerminalApp.ExpandDirtyRectAroundWideGlyphs(buffer, rect);
+        var aligned = buffer.AlignToGlyphBoundaries(rect);
 
         Assert.AreEqual(4, aligned.Width, "the continuation of the wide glyph must be inside the rect");
     }
@@ -63,7 +63,7 @@ public sealed class DirtyRectWideGlyphTests
         buffer.SetCell(4, 0, new Rune('b'), Style.None);
 
         var rect = new Rectangle(2, 0, 2, 1);
-        var aligned = TerminalApp.ExpandDirtyRectAroundWideGlyphs(buffer, rect);
+        var aligned = buffer.AlignToGlyphBoundaries(rect);
 
         Assert.AreEqual(rect, aligned);
     }
@@ -81,7 +81,7 @@ public sealed class DirtyRectWideGlyphTests
         buffer.SetCell(2, 1, new Rune('中'), Style.None);
 
         var rect = new Rectangle(3, 0, 2, 3);
-        var aligned = TerminalApp.ExpandDirtyRectAroundWideGlyphs(buffer, rect);
+        var aligned = buffer.AlignToGlyphBoundaries(rect);
 
         Assert.AreEqual(2, aligned.X);
         Assert.AreEqual(3, aligned.Width);
@@ -98,7 +98,7 @@ public sealed class DirtyRectWideGlyphTests
         buffer.SetCell(2, 0, new Rune('中'), Style.None);
 
         var rect = new Rectangle(3, 0, 0, 0);
-        var aligned = TerminalApp.ExpandDirtyRectAroundWideGlyphs(buffer, rect);
+        var aligned = buffer.AlignToGlyphBoundaries(rect);
 
         Assert.AreEqual(rect, aligned);
     }
@@ -114,10 +114,130 @@ public sealed class DirtyRectWideGlyphTests
         // Wide glyph occupying the last two columns; the continuation is the final column.
         buffer.SetCell(2, 0, new Rune('中'), Style.None);
 
-        var aligned = TerminalApp.ExpandDirtyRectAroundWideGlyphs(buffer, new Rectangle(3, 0, 1, 1));
+        var aligned = buffer.AlignToGlyphBoundaries(new Rectangle(3, 0, 1, 1));
 
         Assert.AreEqual(2, aligned.X);
         Assert.IsTrue(aligned.Right <= buffer.Width, $"rect must stay inside the buffer, got {aligned}");
+    }
+
+    /// <summary>
+    /// A rectangle coming from a caller is clamped to the buffer in 64 bits, so a region that starts
+    /// outside or is wider than the screen cannot overflow into a negative width.
+    /// </summary>
+    [TestMethod]
+    public void RectangleOutsideTheBuffer_IsClamped()
+    {
+        var buffer = new CellBuffer(6, 2);
+        buffer.Clear(Style.None);
+        buffer.SetCell(4, 1, new Rune('中'), Style.None);
+
+        // The region ends on the continuation of the glyph on the last row once clamped to the buffer.
+        var aligned = buffer.AlignToGlyphBoundaries(new Rectangle(-3, -4, 8, int.MaxValue));
+
+        Assert.AreEqual(new Rectangle(0, 0, 6, 2), aligned);
+    }
+
+    /// <summary>
+    /// The invariant the whole alignment exists for: with a clip aligned to glyph boundaries,
+    /// clearing it never modifies a cell outside the clip. Every rectangle of a row holding wide
+    /// glyphs is swept, because a single missed side is a permanent artifact on screen.
+    /// </summary>
+    [TestMethod]
+    public void ClearInsideAlignedClip_NeverTouchesCellsOutsideIt()
+    {
+        const int width = 10;
+        var buffer = new CellBuffer(width, 1);
+
+        for (var left = 0; left < width; left++)
+        {
+            for (var span = 1; left + span <= width; span++)
+            {
+                buffer.Clear(Style.None);
+                buffer.WriteText(0, 0, "中文a字", Style.None);
+                var reference = buffer.UnsafeScalars.ToArray();
+                var referenceStyles = buffer.UnsafeCells.ToArray();
+
+                var rect = new Rectangle(left, 0, span, 1);
+                var aligned = buffer.AlignToGlyphBoundaries(rect);
+                var because = $"clearing {aligned} of {rect}";
+
+                buffer.PushClip(aligned);
+                buffer.ClearCurrentClip(Style.None);
+                buffer.PopClip();
+
+                for (var x = 0; x < width; x++)
+                {
+                    if (aligned.Contains(x, 0))
+                    {
+                        continue;
+                    }
+
+                    Assert.AreEqual(reference[x], buffer.UnsafeScalars[x], $"{because} changed the glyph at column {x}");
+                    Assert.AreEqual(referenceStyles[x], buffer.UnsafeCells[x], $"{because} changed the style at column {x}");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// End-to-end over every rectangle of the screen: a dirty pass repainting a region must leave
+    /// the buffer cell-for-cell identical to a full pass. Any difference is the artifact the
+    /// alignment exists to prevent — a cell a later write never reaches.
+    /// </summary>
+    [TestMethod]
+    public void DirtyPass_MatchesFullPass_ForEveryRectangle()
+    {
+        const int width = 10;
+        var visual = new TextBlock { Text = "中文ab字" };
+        var full = VisualSnapshotRenderer.Render(visual, width: width, maxHeight: 1);
+        var baseStyle = visual.GetTheme().BaseTextStyle();
+
+        for (var left = 0; left < width; left++)
+        {
+            for (var span = 1; left + span <= width; span++)
+            {
+                var dirty = new CellBuffer(width, 1);
+                dirty.Clear(baseStyle);
+
+                // The first render is the previous frame; the second one is the dirty pass over it.
+                visual.RenderTree(dirty);
+
+                var aligned = dirty.AlignToGlyphBoundaries(new Rectangle(left, 0, span, 1));
+                dirty.PushClip(aligned);
+                dirty.ClearCurrentClip(baseStyle);
+                try
+                {
+                    visual.RenderTree(dirty);
+                }
+                finally
+                {
+                    dirty.PopClip();
+                }
+
+                AssertSameFrame(full, dirty, $"dirty pass over {new Rectangle(left, 0, span, 1)} (aligned to {aligned})");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Asserts two rendered frames hold the same cells.
+    /// </summary>
+    private static void AssertSameFrame(CellBuffer expected, CellBuffer actual, string because)
+    {
+        var expectedScalars = expected.UnsafeScalars;
+        var actualScalars = actual.UnsafeScalars;
+        var expectedCells = expected.UnsafeCells;
+        var actualCells = actual.UnsafeCells;
+        var expectedHyperlinks = expected.UnsafeHyperlinks;
+        var actualHyperlinks = actual.UnsafeHyperlinks;
+
+        for (var i = 0; i < expectedScalars.Length; i++)
+        {
+            var position = $"cell {i % expected.Width},{i / expected.Width}";
+            Assert.AreEqual(expectedScalars[i], actualScalars[i], $"{because}: the glyph of {position} differs");
+            Assert.AreEqual(expectedCells[i], actualCells[i], $"{because}: the style of {position} differs");
+            Assert.AreEqual(expectedHyperlinks[i], actualHyperlinks[i], $"{because}: the hyperlink of {position} differs");
+        }
     }
 
     /// <summary>

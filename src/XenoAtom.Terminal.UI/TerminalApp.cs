@@ -2630,6 +2630,10 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
             var dirtyRect = _pendingRenderDirtyRectValid ? ClampToViewport(_pendingRenderDirtyRect, width, height) : default;
             if (dirtyRect.Width > 0 && dirtyRect.Height > 0)
             {
+                // A dirty pass clips the scene to this rectangle, and ClearCurrentClip blanks the neighbour of a
+                // continuation marker even outside its clip. Align once here so the clip, the diagnostics and the
+                // graphics repaint bounds all describe the cells the pass really rewrites.
+                dirtyRect = buffer.AlignToGlyphBoundaries(dirtyRect);
                 metrics?.AddSceneDirtyRect(dirtyRect);
             }
 
@@ -2720,6 +2724,7 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
             var dirtyRect = _pendingRenderDirtyRectValid ? ClampToViewport(_pendingRenderDirtyRect, width, buffer.Height) : default;
             if (dirtyRect.Width > 0 && dirtyRect.Height > 0)
             {
+                dirtyRect = buffer.AlignToGlyphBoundaries(dirtyRect);
                 metrics?.AddSceneDirtyRect(dirtyRect);
             }
 
@@ -2838,10 +2843,8 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
                 buffer.Clear(baseStyle);
                 break;
             case SceneRenderMode.Dirty:
-                // The clip must not cut a wide glyph in half: ClearCurrentClip clears a 1-cell halo
-                // around continuation cells, and a halo cell outside the clip is cleared but never
-                // repainted, leaving a permanent 1-cell block of the base background.
-                buffer.PushClip(ExpandDirtyRectAroundWideGlyphs(buffer, dirtyRect));
+                // dirtyRect is aligned to wide-glyph boundaries by the caller, so ClearCurrentClip stays inside it.
+                buffer.PushClip(dirtyRect);
                 buffer.ClearCurrentClip(baseStyle);
                 break;
             default:
@@ -2868,57 +2871,6 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
                 buffer.PopClip();
             }
         }
-    }
-
-    /// <summary>
-    /// Expands a dirty rectangle so that it does not cut a wide glyph in half.
-    /// </summary>
-    /// <param name="buffer">The buffer holding the previously rendered frame.</param>
-    /// <param name="rect">The dirty rectangle, in cell coordinates.</param>
-    /// <returns>The rectangle expanded to include any straddling wide glyph.</returns>
-    internal static Rectangle ExpandDirtyRectAroundWideGlyphs(CellBuffer buffer, in Rectangle rect)
-    {
-        if (rect.Width <= 0 || rect.Height <= 0)
-        {
-            return rect;
-        }
-
-        var width = buffer.Width;
-        var cells = buffer.UnsafeCells;
-        var left = rect.X;
-        var right = rect.Right;
-        var top = rect.Y;
-        var bottom = rect.Bottom;
-
-        // Left edge: a continuation at the boundary means its lead sits one column to the left, outside the rectangle.
-        if (left > 0 && left < width)
-        {
-            for (var y = top; y < bottom; y++)
-            {
-                if (cells[(y * width) + left].IsContinuation)
-                {
-                    left--;
-                    break;
-                }
-            }
-        }
-
-        // Right edge is exclusive: a continuation just past it means the last column inside the rectangle is a wide lead.
-        if (right > 0 && right < width)
-        {
-            for (var y = top; y < bottom; y++)
-            {
-                if (cells[(y * width) + right].IsContinuation)
-                {
-                    right++;
-                    break;
-                }
-            }
-        }
-
-        return left == rect.X && right == rect.Right
-            ? rect
-            : new Rectangle(left, top, Math.Max(0, right - left), rect.Height);
     }
 
     private void CollectGraphicsCommands(in Rectangle viewportBounds, DebugOverlayMetrics? metrics)

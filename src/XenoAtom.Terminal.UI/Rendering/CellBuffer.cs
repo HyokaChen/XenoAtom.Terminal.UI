@@ -117,7 +117,9 @@ public sealed class CellBuffer
     public void ClearCurrentClip(Style style)
     {
         // Note: we intentionally clear a 1-cell halo around any continuation cells to avoid leaving dangling
-        // continuation markers when partially clearing an area (e.g., dirty rect boundaries).
+        // continuation markers when partially clearing an area (e.g., dirty rect boundaries). The halo also reaches
+        // cells outside the clip: align the clip with AlignToGlyphBoundaries first, or those cells are cleared and
+        // never repainted.
         var clip = _clipRect;
         if (clip.Width <= 0 || clip.Height <= 0)
         {
@@ -165,6 +167,48 @@ public sealed class CellBuffer
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Expands a rectangle until its edges fall on wide-glyph boundaries, clamped to the buffer.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="ClearCurrentClip"/> blanks the cell next to a continuation marker even when that cell lies outside the
+    /// clip, so a clip cutting a wide glyph in half clears a cell that no later write repaints: a permanent block of the
+    /// base style stays where the glyph was. Align a clip with this method before clearing a region inside it.
+    /// </remarks>
+    /// <param name="rect">The rectangle to align, in cell coordinates.</param>
+    /// <returns>
+    /// <paramref name="rect"/> clamped to the buffer and widened by one column on each side whose boundary cuts a wide glyph.
+    /// </returns>
+    public Rectangle AlignToGlyphBoundaries(Rectangle rect)
+    {
+        var left = Math.Clamp(rect.X, 0, Width);
+        var right = (int)Math.Clamp((long)rect.X + rect.Width, left, Width);
+        var top = Math.Clamp(rect.Y, 0, Height);
+        var bottom = (int)Math.Clamp((long)rect.Y + rect.Height, top, Height);
+
+        // A wide glyph owns exactly two cells, so one row that is cut is enough to decide each side.
+        var cutLeft = false;
+        var cutRight = false;
+        for (var y = top; y < bottom && !(cutLeft && cutRight); y++)
+        {
+            var row = y * Width;
+            cutLeft |= left > 0 && _cells[row + left].IsContinuation;
+            cutRight |= right < Width && _cells[row + right].IsContinuation;
+        }
+
+        if (cutLeft)
+        {
+            left--;
+        }
+
+        if (cutRight)
+        {
+            right++;
+        }
+
+        return new Rectangle(left, top, right - left, bottom - top);
     }
 
     internal bool ClipIntersects(Rectangle rect)
