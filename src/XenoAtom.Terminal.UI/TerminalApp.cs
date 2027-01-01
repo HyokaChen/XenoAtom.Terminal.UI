@@ -1512,6 +1512,11 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
     /// The region is combined with any pending dirty rect, so the scene is rendered again inside it. The repair is consumed by
     /// the next render pass.
     /// </para>
+    /// <para>
+    /// Fullscreen hosts only: the repair works by invalidating the cells of the previous frame, so that the diff emits them again
+    /// even though the buffer holds the same content. An inline host keeps its own cache and repaints in full on a resize, so it
+    /// has no per-region equivalent and a call there only marks the region dirty.
+    /// </para>
     /// </remarks>
     public void RequestRegionRender(Rectangle region)
     {
