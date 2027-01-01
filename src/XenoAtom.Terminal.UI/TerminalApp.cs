@@ -115,6 +115,8 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
     private bool _forceNextFullRepaint;
     private bool _isRendering;
     private bool _deferredFullRepaintRequest;
+    private bool _deferredRegionRepaintValid;
+    private Rectangle _deferredRegionRepaint;
     private bool _graphicsDisplayListDirty;
 
     private int _lastRenderWidth;
@@ -1495,6 +1497,56 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
         RequestRender();
     }
 
+    /// <summary>
+    /// Requests a repaint of a rectangular region of the screen on the next render pass.
+    /// </summary>
+    /// <param name="region">The region in cell coordinates.</param>
+    /// <remarks>
+    /// <para>
+    /// Unlike <see cref="RequestFullRender"/>, only the cells inside <paramref name="region"/> are rewritten; the rest of the
+    /// screen is left untouched. Use it to repair a region that was overwritten behind the renderer's back (for example by a
+    /// terminal IME composition overlay that restores cells without their colors), without clearing the screen or resetting the
+    /// diff state.
+    /// </para>
+    /// <para>
+    /// The region is combined with any pending dirty rect, so the scene is rendered again inside it. The repair is consumed by
+    /// the next render pass.
+    /// </para>
+    /// </remarks>
+    public void RequestRegionRender(Rectangle region)
+    {
+        VerifyAccess();
+        var width = Math.Max(1, _terminal.Size.Columns);
+        var height = Math.Max(1, _renderBuffer?.Height ?? _terminal.Size.Rows);
+        var clamped = ClampToViewport(region, width, height);
+        if (clamped.Width <= 0 || clamped.Height <= 0)
+        {
+            return;
+        }
+
+        if (_isRendering)
+        {
+            // The frame being rendered must finish against the previous frame it is diffing. Apply the repair to the last
+            // emitted frame once the pass completes.
+            if (_deferredRegionRepaintValid)
+            {
+                _deferredRegionRepaint = Rectangle.Union(_deferredRegionRepaint, clamped);
+            }
+            else
+            {
+                _deferredRegionRepaint = clamped;
+                _deferredRegionRepaintValid = true;
+            }
+        }
+        else
+        {
+            _fullscreenHost?.InvalidatePreviousCells(clamped);
+            AddPendingRenderDirtyRect(clamped);
+        }
+
+        RequestRender();
+    }
+
     internal void RequestAnimation()
     {
         _nextAnimationTick = 0;
@@ -2392,15 +2444,24 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
         var expanded = new Rectangle(x, bounds.Y, Math.Max(0, right - x), bounds.Height);
 
         _debugOverlayMetrics?.AddSceneDirtyRect(expanded);
+        AddPendingRenderDirtyRect(expanded);
+    }
+
+    private void AddPendingRenderDirtyRect(in Rectangle rect)
+    {
+        if (rect.Width <= 0 || rect.Height <= 0)
+        {
+            return;
+        }
 
         if (!_pendingRenderDirtyRectValid)
         {
-            _pendingRenderDirtyRect = expanded;
+            _pendingRenderDirtyRect = rect;
             _pendingRenderDirtyRectValid = true;
         }
         else
         {
-            _pendingRenderDirtyRect = Rectangle.Union(_pendingRenderDirtyRect, expanded);
+            _pendingRenderDirtyRect = Rectangle.Union(_pendingRenderDirtyRect, rect);
         }
     }
 
@@ -2727,6 +2788,13 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
             _fullscreenHost?.Reset();
         }
 
+        if (_deferredRegionRepaintValid)
+        {
+            _fullscreenHost?.InvalidatePreviousCells(_deferredRegionRepaint);
+            AddPendingRenderDirtyRect(_deferredRegionRepaint);
+            _deferredRegionRepaintValid = false;
+        }
+
         _forceNextFullRepaint = _deferredFullRepaintRequest;
         _deferredFullRepaintRequest = false;
         _isRendering = false;
@@ -2765,7 +2833,10 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
                 buffer.Clear(baseStyle);
                 break;
             case SceneRenderMode.Dirty:
-                buffer.PushClip(dirtyRect);
+                // The clip must not cut a wide glyph in half: ClearCurrentClip clears a 1-cell halo
+                // around continuation cells, and a halo cell outside the clip is cleared but never
+                // repainted, leaving a permanent 1-cell block of the base background.
+                buffer.PushClip(ExpandDirtyRectAroundWideGlyphs(buffer, dirtyRect));
                 buffer.ClearCurrentClip(baseStyle);
                 break;
             default:
@@ -2792,6 +2863,57 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
                 buffer.PopClip();
             }
         }
+    }
+
+    /// <summary>
+    /// Expands a dirty rectangle so that it does not cut a wide glyph in half.
+    /// </summary>
+    /// <param name="buffer">The buffer holding the previously rendered frame.</param>
+    /// <param name="rect">The dirty rectangle, in cell coordinates.</param>
+    /// <returns>The rectangle expanded to include any straddling wide glyph.</returns>
+    internal static Rectangle ExpandDirtyRectAroundWideGlyphs(CellBuffer buffer, in Rectangle rect)
+    {
+        if (rect.Width <= 0 || rect.Height <= 0)
+        {
+            return rect;
+        }
+
+        var width = buffer.Width;
+        var cells = buffer.UnsafeCells;
+        var left = rect.X;
+        var right = rect.Right;
+        var top = rect.Y;
+        var bottom = rect.Bottom;
+
+        // Left edge: a continuation at the boundary means its lead sits one column to the left, outside the rectangle.
+        if (left > 0 && left < width)
+        {
+            for (var y = top; y < bottom; y++)
+            {
+                if (cells[(y * width) + left].IsContinuation)
+                {
+                    left--;
+                    break;
+                }
+            }
+        }
+
+        // Right edge is exclusive: a continuation just past it means the last column inside the rectangle is a wide lead.
+        if (right > 0 && right < width)
+        {
+            for (var y = top; y < bottom; y++)
+            {
+                if (cells[(y * width) + right].IsContinuation)
+                {
+                    right++;
+                    break;
+                }
+            }
+        }
+
+        return left == rect.X && right == rect.Right
+            ? rect
+            : new Rectangle(left, top, Math.Max(0, right - left), rect.Height);
     }
 
     private void CollectGraphicsCommands(in Rectangle viewportBounds, DebugOverlayMetrics? metrics)
@@ -2998,8 +3120,9 @@ public sealed partial class TerminalApp : DispatcherObject, IAsyncDisposable, IV
     {
         var x0 = Math.Clamp(rect.X, 0, width);
         var y0 = Math.Clamp(rect.Y, 0, height);
-        var x1 = Math.Clamp(rect.Right, 0, width);
-        var y1 = Math.Clamp(rect.Bottom, 0, height);
+        // Clip in 64 bits: X + Width of a caller-provided rectangle can overflow.
+        var x1 = (int)Math.Clamp((long)rect.X + rect.Width, x0, width);
+        var y1 = (int)Math.Clamp((long)rect.Y + rect.Height, y0, height);
         return new Rectangle(x0, y0, Math.Max(0, x1 - x0), Math.Max(0, y1 - y0));
     }
 
